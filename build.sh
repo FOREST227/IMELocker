@@ -16,6 +16,8 @@ case "${TARGET_VALUE}" in
 esac
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$ROOT_DIR/scripts/toolchain.sh"
+source "$ROOT_DIR/scripts/signing.sh"
 BUILD_DIR="${ROOT_DIR}/build"
 BIN_DIR="${BUILD_DIR}/bin"
 MODULE_CACHE_DIR="${BUILD_DIR}/ModuleCache"
@@ -27,7 +29,7 @@ SWIFT_SOURCES=("${ROOT_DIR}"/src/*.swift)
 
 compile() {
   local arch="$1"
-  swiftc -O -sdk "${SDK_PATH}" \
+  swiftc "${IME_SWIFT_FLAGS[@]}" -O -sdk "${SDK_PATH}" \
     -framework Cocoa -framework Carbon -framework ServiceManagement \
     -module-cache-path "${MODULE_CACHE_DIR}/${arch}" \
     -target "${arch}-apple-macosx12.0" \
@@ -59,8 +61,13 @@ make_bundle() {
   mkdir -p "${app_dir}/Contents/MacOS" "${app_dir}/Contents/Resources"
   cp "${ROOT_DIR}/Resources/Info.plist" "${app_dir}/Contents/Info.plist"
   cp "${ROOT_DIR}/Resources/AppIcon.icns" "${app_dir}/Contents/Resources/AppIcon.icns"
+  printf '%s\n' "$IME_BUILD_FLAVOR" > "$app_dir/Contents/Resources/BuildFlavor.txt"
   cp "${BIN_DIR}/${APP_EXEC_NAME}-${arch}" "${app_dir}/Contents/MacOS/${APP_EXEC_NAME}"
-  codesign --force --sign - "${app_dir}"
+  if [[ "$IME_SIGNING" == developer-id ]]; then
+    codesign --force --options runtime --timestamp --sign "$IMELOCKER_SIGN_IDENTITY" "${app_dir}"
+  else
+    codesign --force --sign - "${app_dir}"
+  fi
   bash "${ROOT_DIR}/scripts/verify_app.sh" "${app_dir}" "${arch}"
   echo "Built: ${app_dir} (${arch})"
 }

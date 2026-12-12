@@ -17,19 +17,19 @@ enum StatusIconTone: Equatable {
 /// 每个符号维护一条回退链：首选（SF Symbols 3+/4+）→ 简化版 → 基础版（SF Symbols 1）。
 /// macOS 12+ 对应 SF Symbols 3，但早期 12.0 构建可能存在个别缺失，
 /// 因此所有链的最后一项均为 SF Symbols 1 就有的符号。
+@MainActor
 enum SFSymbol {
   // MARK: - 锁定状态图标（状态栏 + 菜单共用）
 
   static let statusLockEnabled = ["lock.shield.fill", "lock.shield", "lock.fill", "lock"]
   static let statusLockUnlocked = ["lock.open", "lock.slash", "lock"]
-  static let statusLockPaused = ["pause.circle.fill", "pause.circle", "lock.shield", "lock"]
+  static let statusLockPaused = ["pause.circle.fill", "pause.circle", "pause"]
   static let statusLockWarning = [
     "exclamationmark.shield.fill", "exclamationmark.shield",
     "exclamationmark.triangle.fill", "exclamationmark.triangle", "lock",
   ]
   static let statusLockRestoring = [
-    "lock.trianglebadge.exclamationmark.fill",
-    "exclamationmark.shield.fill", "exclamationmark.triangle.fill", "lock",
+    "arrow.triangle.2.circlepath", "arrow.clockwise.circle", "arrow.clockwise",
   ]
 
   static func statusCandidates(for status: LockStatus) -> [String] {
@@ -37,17 +37,23 @@ enum SFSymbol {
     case .locked: return statusLockEnabled
     case .disabled: return statusLockUnlocked
     case .paused, .pausedForApp: return statusLockPaused
-    case .targetUnavailable, .noTarget: return statusLockWarning
+    case .targetUnavailable: return statusLockWarning
+    case .noTarget: return ["keyboard", "plus.circle", "plus"]
     case .restoring: return statusLockRestoring
+    case .waiting: return ["hourglass", "clock"]
+    case .verifying: return ["magnifyingglass.circle", "magnifyingglass"]
+    case .unknown: return ["questionmark.diamond", "questionmark.circle"]
+    case .ambiguous: return ["square.stack.3d.up", "square.on.square"]
+    case .failed: return ["xmark.octagon.fill", "xmark.circle.fill", "xmark"]
     }
   }
 
   static func statusTone(for status: LockStatus) -> StatusIconTone {
     switch status {
     case .locked: return .matched
-    case .restoring: return .mismatch
-    case .targetUnavailable, .noTarget: return .warning
-    case .paused, .pausedForApp: return .paused
+    case .restoring, .verifying: return .mismatch
+    case .targetUnavailable, .noTarget, .failed, .unknown, .ambiguous: return .warning
+    case .paused, .pausedForApp, .waiting: return .paused
     case .disabled: return .neutral
     }
   }
@@ -63,7 +69,7 @@ enum SFSymbol {
     let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     return isDark
       ? NSColor(srgbRed: 1.0, green: 0.84, blue: 0.04, alpha: 1.0)
-      : NSColor(srgbRed: 0.86, green: 0.64, blue: 0.0, alpha: 1.0)
+      : NSColor(srgbRed: 0.74, green: 0.53, blue: 0.0, alpha: 1.0)
   }
 
   static func statusColor(for status: LockStatus) -> NSColor? {
@@ -141,13 +147,14 @@ enum AppConstants {
   static let legacyBundleIdentifier = "com.example.InputSourceLock"
   static let loggerSubsystem = "com.forest227.IMELocker"
   static let relaunchArgument = "--relaunch"
-  static let statusImageAccessibilityDescription = "Input Source Lock"
+  static let statusImageAccessibilityDescription = "输入法锁定"
   static let unknownInputSourceName = "未知"
   static let noSelectableInputSourcesText = "（未发现可选输入法）"
   static let latestReleasePageURL = URL(string: "https://github.com/FOREST227/IMELocker/releases/latest")!
   static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/FOREST227/IMELocker/releases/latest")!
 }
 
+@MainActor
 enum AlertPresenter {
   static func show(title: String, message: String) {
     NSApp.activate(ignoringOtherApps: true)
@@ -160,6 +167,7 @@ enum AlertPresenter {
   }
 }
 
+@MainActor
 enum SingleInstanceGuard {
   static func shouldExit(
     arguments: [String] = CommandLine.arguments,

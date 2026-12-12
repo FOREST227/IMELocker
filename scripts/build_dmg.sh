@@ -3,6 +3,8 @@ set -euo pipefail
 # ./scripts/build_dmg.sh [VERSION] [universal|arm64|x86_64] [--skip-build]
 # --skip-build reuses build/<architecture>/ from build.sh --target all.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/scripts/toolchain.sh"
+source "$ROOT_DIR/scripts/signing.sh"
 BUILD_DIR="${ROOT_DIR}/build"
 APP_NAME="输入法锁定"
 PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${ROOT_DIR}/Resources/Info.plist")"
@@ -19,6 +21,10 @@ if [[ "${VERSION}" != "${PLIST_VERSION}" ]]; then
   echo "error: Release ${VERSION} does not match Info.plist ${PLIST_VERSION}; update the source version before packaging." >&2
   exit 1
 fi
+if [[ "$IME_SIGNING" == developer-id && -z "${IMELOCKER_NOTARY_PROFILE:-}" ]]; then
+  echo 'error: Developer ID packaging requires an existing IMELOCKER_NOTARY_PROFILE in Keychain' >&2
+  exit 1
+fi
 
 if [[ "${3:-}" == --skip-build ]]; then
   APP_PATH="${BUILD_DIR}/${TARGET}/${APP_NAME}.app"
@@ -32,9 +38,11 @@ if [[ "${APP_VERSION}" != "${VERSION}" ]]; then
 fi
 bash "${ROOT_DIR}/scripts/verify_app.sh" "${APP_PATH}" "${TARGET}"
 
-DMG_PATH="${BUILD_DIR}/IMELocker-v${VERSION}-${TARGET}.dmg"
-STAGING_DIR="$(mktemp -d "${BUILD_DIR}/dmg-root.XXXXXX")"
-trap 'rm -rf "${STAGING_DIR}"' EXIT
+WORK_DIR="$(mktemp -d "${BUILD_DIR}/dmg-work.XXXXXX")"
+trap 'rm -rf "$WORK_DIR"' EXIT
+STAGING_DIR="$WORK_DIR/content"
+mkdir "$STAGING_DIR"
+DMG_PATH="$WORK_DIR/IMELocker-v${VERSION}-${TARGET}.dmg"
 cp -R "${APP_PATH}" "${STAGING_DIR}/"
 ln -s /Applications "${STAGING_DIR}/Applications"
 retry_hdiutil() {
@@ -54,5 +62,20 @@ retry_hdiutil() {
 
 retry_hdiutil hdiutil create -volname "${APP_NAME}" -srcfolder "${STAGING_DIR}" -ov \
   -format UDZO -imagekey zlib-level=9 "${DMG_PATH}"
-retry_hdiutil hdiutil verify "${DMG_PATH}"
-echo "Built: ${DMG_PATH}"
+if [[ "$IME_SIGNING" == developer-id ]]; then
+  codesign --force --timestamp --sign "$IMELOCKER_SIGN_IDENTITY" "$DMG_PATH"
+  verify_distribution_signature "$DMG_PATH" dmg
+  xcrun notarytool submit "$DMG_PATH" --keychain-profile "$IMELOCKER_NOTARY_PROFILE" \
+    --wait --output-format json > "$WORK_DIR/result.json"
+  python3 -c 'import json, sys
+response = json.load(sys.stdin)
+if response.get("status") != "Accepted":
+    sys.exit("error: notarization not accepted; review submission " + str(response.get("id", "unknown")))' \
+    < "$WORK_DIR/result.json"
+  xcrun stapler staple "$DMG_PATH"
+fi
+
+# Never expose a partially signed or unverified image at the output path.
+bash "$ROOT_DIR/scripts/verify_dmg.sh" "$DMG_PATH" "$TARGET" "$APP_PATH"
+mv -f "$DMG_PATH" "$BUILD_DIR/"
+echo "Built: $BUILD_DIR/${DMG_PATH##*/}"

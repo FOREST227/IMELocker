@@ -2,14 +2,15 @@ import Foundation
 import ServiceManagement
 import os.log
 
-enum LaunchAtLoginStatus: Equatable {
+enum LaunchAtLoginStatus: Equatable, Sendable {
   case enabled
   case disabled
   case requiresApproval
   case notFound
   case unsupported
 
-  var isEffectivelyEnabled: Bool {
+  /// 已申请注册不代表 macOS 已批准登录启动。
+  var isRegistered: Bool {
     switch self {
     case .enabled, .requiresApproval:
       return true
@@ -17,6 +18,8 @@ enum LaunchAtLoginStatus: Equatable {
       return false
     }
   }
+
+  var isEffectivelyEnabled: Bool { self == .enabled }
 
   var description: String {
     switch self {
@@ -34,6 +37,7 @@ enum LaunchAtLoginStatus: Equatable {
   }
 }
 
+@MainActor
 final class LaunchAtLoginService {
   private let log = Logger(subsystem: AppConstants.loggerSubsystem, category: "LaunchAtLoginService")
 
@@ -94,7 +98,7 @@ final class LaunchAtLoginService {
     do {
       try operation()
     } catch {
-      log.error("\(actionName, privacy: .public) failed: \(String(describing: error), privacy: .public)")
+      log.error("\(actionName, privacy: .public) failed: \(String(describing: error), privacy: .private)")
       throw error
     }
   }

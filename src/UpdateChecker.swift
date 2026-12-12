@@ -42,16 +42,17 @@ struct ReleaseVersion: Comparable {
 }
 
 /// Called from the main thread; results are always delivered asynchronously on it.
+@MainActor
 final class UpdateChecker {
   private let session: URLSession
   private var cached: (version: String, date: Date)?
-  private var pending: [(String?) -> Void] = []
+  private var pending: [@MainActor (String?) -> Void] = []
   private var task: URLSessionDataTask?
 
   init(session: URLSession = .shared) { self.session = session }
   deinit { task?.cancel() }
 
-  func check(completion: @escaping (String?) -> Void) {
+  func check(completion: @escaping @MainActor (String?) -> Void) {
     if let cached, Date().timeIntervalSince(cached.date) < 15 * 60 {
       DispatchQueue.main.async { completion(cached.version) }
       return

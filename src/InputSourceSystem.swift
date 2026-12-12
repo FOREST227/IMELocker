@@ -1,12 +1,21 @@
 import Cocoa
 import Carbon
 
-struct RunningAppInfo: Equatable, Hashable {
+struct RunningAppInfo: Hashable, Sendable {
   let bundleIdentifier: String
   let localizedName: String
+  /// Live identity only. Exclusions persist bundle IDs, never process IDs.
+  let pid: Int32?
+
+  init(bundleIdentifier: String, localizedName: String, pid: Int32? = nil) {
+    self.bundleIdentifier = bundleIdentifier
+    self.localizedName = localizedName
+    self.pid = pid
+  }
 }
 
 /// Isolates frontmost application lookup for per-app exclusion policy and testing.
+@MainActor
 protocol FrontmostAppProvider {
   func frontmostApp() -> RunningAppInfo?
 }
@@ -14,19 +23,19 @@ protocol FrontmostAppProvider {
 struct WorkspaceFrontmostAppProvider: FrontmostAppProvider {
   func frontmostApp() -> RunningAppInfo? {
     guard let app = NSWorkspace.shared.frontmostApplication,
-          let bundleID = app.bundleIdentifier,
-          !bundleID.isEmpty else {
-      return nil
-    }
-    if bundleID == Bundle.main.bundleIdentifier {
-      return nil
-    }
-    let name = (app.localizedName?.isEmpty == false) ? app.localizedName! : bundleID
-    return RunningAppInfo(bundleIdentifier: bundleID, localizedName: name)
+          let bundleID = app.bundleIdentifier, !bundleID.isEmpty,
+          bundleID != Bundle.main.bundleIdentifier,
+          !app.isTerminated, app.processIdentifier > 0 else { return nil }
+    let name = app.localizedName ?? ""
+    return RunningAppInfo(
+      bundleIdentifier: bundleID, localizedName: name.isEmpty ? bundleID : name,
+      pid: app.processIdentifier
+    )
   }
 }
 
-/// Reports live keyboard/mouse interaction state without requiring Accessibility or Input Monitoring permissions.
+/// Reports interaction state, not keys or text. No global event tap.
+@MainActor
 protocol UserActivityProvider {
   func secondsSinceLastKeyboardActivity() -> TimeInterval
   var hasActiveModifierKeys: Bool { get }
@@ -45,206 +54,161 @@ struct CoreGraphicsUserActivityProvider: UserActivityProvider {
     !NSEvent.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
   }
 
-  var hasPressedMouseButtons: Bool {
-    NSEvent.pressedMouseButtons != 0
-  }
+  var hasPressedMouseButtons: Bool { NSEvent.pressedMouseButtons != 0 }
 }
 
-/// Switches CJK / input-method sources through the focused app's Text Services Manager port
-/// (the same path macOS's Input menu uses) to avoid the cross-process TISSelectInputSource race
-/// where IMK activates and drops the input controller 1–8 ms later, leaving typing stuck in ASCII.
-enum FocusedAppTSMSwitcher {
-  private static let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
-  private static let tsmPortName = "com.apple.tsm.portname" as CFString
-  private static let selectMessageID: Int32 = 7
-  private static let messageTimeout: CFTimeInterval = 0.25
-
-  private typealias KeyFocusFn = @convention(c) (
-    UnsafeMutablePointer<ProcessSerialNumber>,
-    UnsafeMutablePointer<DarwinBoolean>
-  ) -> Int32
-  private typealias PSNToPIDFn = @convention(c) (
-    UnsafePointer<ProcessSerialNumber>,
-    UnsafeMutablePointer<pid_t>
-  ) -> OSStatus
-  private typealias RemotePortFn = @convention(c) (
-    CFAllocator?,
-    CFString,
-    pid_t
-  ) -> Unmanaged<CFMessagePort>?
-  private typealias FlattenFn = @convention(c) (
-    TISInputSource,
-    UnsafeMutablePointer<Unmanaged<AnyObject>?>
-  ) -> DarwinBoolean
-
-  private static func symbol<T>(_ name: String, as _: T.Type) -> T? {
-    dlsym(rtldDefault, name).map { unsafeBitCast($0, to: T.self) }
-  }
-
-  private static func focusedProcessPID() -> pid_t? {
-    if let keyFocus = symbol("CPSGetKeyFocusProcess", as: KeyFocusFn.self),
-       let psnToPID = symbol("GetProcessPID", as: PSNToPIDFn.self) {
-      var psn = ProcessSerialNumber()
-      var ignored: DarwinBoolean = false
-      var pid: pid_t = -1
-      if keyFocus(&psn, &ignored) == 0, psnToPID(&psn, &pid) == noErr, pid > 0 {
-        return pid
-      }
-    }
-    if let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier, frontPID > 0 {
-      return frontPID
-    }
-    return nil
-  }
-
-  static func select(_ source: TISInputSource) -> Bool {
-    guard let remotePort = symbol("CFMessagePortCreatePerProcessRemote", as: RemotePortFn.self),
-          let flatten = symbol("_CreateFlattenedInputSource", as: FlattenFn.self),
-          let pid = focusedProcessPID(),
-          pid != ProcessInfo.processInfo.processIdentifier else {
-      return false
-    }
-
-    var flatRef: Unmanaged<AnyObject>?
-    guard flatten(source, &flatRef).boolValue,
-          let flat = flatRef?.takeRetainedValue() else {
-      return false
-    }
-
-    let request = ["tsmInputSourceSelectedInpSrcKey": flat] as CFDictionary
-    guard let data = CFPropertyListCreateData(nil, request, .xmlFormat_v1_0, 0, nil)?.takeRetainedValue(),
-          let port = remotePort(nil, tsmPortName, pid)?.takeRetainedValue() else {
-      return false
-    }
-
-    var reply: Unmanaged<CFData>?
-    let status = CFMessagePortSendRequest(
-      port,
-      selectMessageID,
-      data,
-      messageTimeout,
-      messageTimeout,
-      CFRunLoopMode.defaultMode.rawValue,
-      &reply
-    )
-    guard status == kCFMessagePortSuccess else { return false }
-
-    if let replyData = reply?.takeRetainedValue(),
-       let dict = CFPropertyListCreateWithData(nil, replyData, 0, nil, nil)?.takeRetainedValue() as? [String: Any],
-       let error = dict["tsmInputModeReplyToServerErrorKey"] as? Int,
-       error != 0 {
-      return false
-    }
-    return true
-  }
-}
-
-/// Isolates system input-source operations from lock policy.
+/// Isolates system input-source operations from lock policy. HIToolbox requires
+/// UI applications to call TextInputSources on the main thread.
+@MainActor
 protocol InputSourceSystem {
   var isSecureInputEnabled: Bool { get }
   func selectableInputSources() -> [InputSource]
   func currentInputSource() -> InputSource?
   func selectInputSource(id: String) -> OSStatus?
+  /// nil means the catalog could not be read; [] is a successful empty read.
+  func readCatalog() -> [InputSource]?
+  func requestSelection(id: String, app: RunningAppInfo, useCompatibility: Bool) -> SwitchOutcome
 }
 
+extension InputSourceSystem {
+  func readCatalog() -> [InputSource]? { selectableInputSources() }
+
+  // Legacy test doubles model just one transport.
+  func requestSelection(id: String, app: RunningAppInfo, useCompatibility: Bool) -> SwitchOutcome {
+    SwitchOutcome(status: selectInputSource(id: id))
+  }
+}
+
+@MainActor
 struct CarbonInputSourceSystem: InputSourceSystem {
-  struct RawSourceDescriptor {
+  struct RawSourceDescriptor: Sendable {
     let id: String
     let name: String
     let isModeEnabledParent: Bool
     let isInputMode: Bool
+    let bundleID: String?
+    let isSelectCapable: Bool
+
+    init(
+      id: String, name: String, isModeEnabledParent: Bool, isInputMode: Bool,
+      bundleID: String? = nil, isSelectCapable: Bool = true
+    ) {
+      self.id = id
+      self.name = name
+      self.isModeEnabledParent = isModeEnabledParent
+      self.isInputMode = isInputMode
+      self.bundleID = bundleID
+      self.isSelectCapable = isSelectCapable
+    }
   }
 
   var isSecureInputEnabled: Bool { IsSecureEventInputEnabled() }
 
+  /// Legacy entry point; the coordinator uses requestSelection with its original app snapshot.
   func selectInputSource(id: String) -> OSStatus? {
-    guard let source = inputSourceRef(byID: id),
-          boolProperty(source, kTISPropertyInputSourceIsEnabled),
-          boolProperty(source, kTISPropertyInputSourceIsSelectCapable) else { return nil }
-    if isInputMethodOrMode(source), FocusedAppTSMSwitcher.select(source) {
-      return noErr
-    }
+    guard let app = WorkspaceFrontmostAppProvider().frontmostApp(),
+          let source = selectableSource(id: id),
+          SwitchTarget.isCurrent(app) else { return nil }
     return TISSelectInputSource(source)
   }
 
-  func currentInputSource() -> InputSource? {
-    guard let unmanaged = TISCopyCurrentKeyboardInputSource() else { return nil }
-    let source = unmanaged.takeRetainedValue()
-    guard let id = stringProperty(source, kTISPropertyInputSourceID) else { return nil }
-    guard let name = stringProperty(source, kTISPropertyLocalizedName) else { return nil }
-    return InputSource(id: id, name: name)
+  func requestSelection(id: String, app: RunningAppInfo, useCompatibility: Bool) -> SwitchOutcome {
+    guard let source = selectableSource(id: id) else { return .unavailable }
+    guard SwitchTarget.isCurrent(app) else { return .staleContext }
+    if useCompatibility {
+      #if !IMELOCKER_PUBLIC_ONLY
+      guard isInputMethodOrMode(source) else { return .unsupported }
+      return FocusedAppTSMSwitcher.select(source, app: app)
+      #else
+      return .unsupported
+      #endif
+    }
+    return SwitchOutcome(status: TISSelectInputSource(source))
   }
 
-  private func inputSourceRef(byID id: String) -> TISInputSource? {
-    let filter = [kTISPropertyInputSourceID: id] as CFDictionary
+  func currentInputSource() -> InputSource? {
+    guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+          let id = stringProperty(source, kTISPropertyInputSourceID) else { return nil }
+    return InputSource(id: id, name: stringProperty(source, kTISPropertyLocalizedName) ?? id)
+  }
+
+  private func selectableSource(id: String) -> TISInputSource? {
+    guard !id.isEmpty else { return nil }
+    let filter = [
+      kTISPropertyInputSourceID: id as CFString,
+      kTISPropertyInputSourceCategory: kTISCategoryKeyboardInputSource
+    ] as CFDictionary
+    guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource],
+          let source = list.first, list.count == 1,
+          boolProperty(source, kTISPropertyInputSourceIsEnabled),
+          boolProperty(source, kTISPropertyInputSourceIsSelectCapable) else { return nil }
+    return source
+  }
+
+  func selectableInputSources() -> [InputSource] { readCatalog() ?? [] }
+
+  func readCatalog() -> [InputSource]? {
+    let filter = [kTISPropertyInputSourceCategory: kTISCategoryKeyboardInputSource] as CFDictionary
     guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource] else {
       return nil
     }
-    return list.first
-  }
-
-  func selectableInputSources() -> [InputSource] {
-    guard let list = TISCreateInputSourceList([kTISPropertyInputSourceCategory: kTISCategoryKeyboardInputSource] as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource] else {
-      return []
-    }
-
-    let modeParentType = kTISTypeKeyboardInputMethodModeEnabled as String
-    let inputModeType = kTISTypeKeyboardInputMode as String
 
     var descriptors: [RawSourceDescriptor] = []
     descriptors.reserveCapacity(list.count)
     for source in list {
-      guard boolProperty(source, kTISPropertyInputSourceIsSelectCapable) else { continue }
       guard boolProperty(source, kTISPropertyInputSourceIsEnabled) else { continue }
-      guard let id = stringProperty(source, kTISPropertyInputSourceID) else { continue }
-      guard let name = stringProperty(source, kTISPropertyLocalizedName) else { continue }
-      let type = stringProperty(source, kTISPropertyInputSourceType)
-      descriptors.append(
-        RawSourceDescriptor(
-          id: id,
-          name: name,
-          isModeEnabledParent: type == modeParentType,
-          isInputMode: type == inputModeType
-        )
-      )
+      guard let id = stringProperty(source, kTISPropertyInputSourceID),
+            let type = stringProperty(source, kTISPropertyInputSourceType) else { return nil }
+      let isParent = type == (kTISTypeKeyboardInputMethodModeEnabled as String)
+      let selectable = boolProperty(source, kTISPropertyInputSourceIsSelectCapable)
+      // TIS can report a non-selectable parent. Preserve it only as evidence.
+      guard isParent || selectable else { continue }
+      descriptors.append(RawSourceDescriptor(
+        id: id, name: stringProperty(source, kTISPropertyLocalizedName) ?? id,
+        isModeEnabledParent: isParent,
+        isInputMode: type == (kTISTypeKeyboardInputMode as String),
+        bundleID: stringProperty(source, kTISPropertyBundleID),
+        isSelectCapable: selectable
+      ))
     }
-
     return Self.filterSelectableSources(descriptors)
   }
 
-  /// Drops mode-enabled parent containers (e.g. `com.tencent.inputmethod.wetype`) when their
-  /// concrete child input modes (e.g. `com.tencent.inputmethod.wetype.pinyin`) are present.
-  /// Selecting a parent container while TIS reports the child mode causes constant ID mismatch
-  /// and repeated re-selection loops during typing.
+  /// Parent migration needs a typed, unambiguous parent in the same bundle.
+  /// ID prefix alone is not evidence. Never pick a mode by localized sort order.
   static func filterSelectableSources(_ descriptors: [RawSourceDescriptor]) -> [InputSource] {
-    let inputModeIDs = descriptors.filter(\.isInputMode).map(\.id)
+    let parents = descriptors.filter(\.isModeEnabledParent)
     var sources: [InputSource] = []
-    sources.reserveCapacity(descriptors.count)
-
-    for entry in descriptors {
-      if entry.isModeEnabledParent {
-        let prefix = entry.id + "."
-        if inputModeIDs.contains(where: { $0.hasPrefix(prefix) }) {
-          continue
+    var redundantParents: Set<String> = []
+    for entry in descriptors where entry.isSelectCapable {
+      var parentID: String?
+      if entry.isInputMode, let bundle = entry.bundleID, !bundle.isEmpty {
+        let matches = parents.filter {
+          $0.bundleID == bundle && entry.id.hasPrefix($0.id + ".")
+        }
+        if matches.count == 1, let parent = matches.first {
+          parentID = parent.id
+          redundantParents.insert(parent.id)
         }
       }
-      sources.append(InputSource(id: entry.id, name: entry.name))
+      sources.append(InputSource(id: entry.id, name: entry.name, parentID: parentID))
     }
-
-    // 稳定排序：先按名称，再按 id
+    sources.removeAll { redundantParents.contains($0.id) }
     sources.sort { lhs, rhs in
-      if lhs.name == rhs.name { return lhs.id < rhs.id }
-      return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+      let ordering = lhs.name.localizedStandardCompare(rhs.name)
+      return ordering == .orderedSame ? lhs.id < rhs.id : ordering == .orderedAscending
     }
     return sources
   }
 
+  #if !IMELOCKER_PUBLIC_ONLY
   private func isInputMethodOrMode(_ source: TISInputSource) -> Bool {
     guard let type = stringProperty(source, kTISPropertyInputSourceType) else { return false }
     return type == (kTISTypeKeyboardInputMode as String)
       || type == (kTISTypeKeyboardInputMethodWithoutModes as String)
       || type == (kTISTypeKeyboardInputMethodModeEnabled as String)
   }
+  #endif
 
   private func anyProperty(_ source: TISInputSource, _ key: CFString) -> AnyObject? {
     guard let ptr = TISGetInputSourceProperty(source, key) else { return nil }
@@ -252,15 +216,11 @@ struct CarbonInputSourceSystem: InputSourceSystem {
   }
 
   private func stringProperty(_ source: TISInputSource, _ key: CFString) -> String? {
-    anyProperty(source, key) as? String
+    guard let value = anyProperty(source, key) as? String, !value.isEmpty else { return nil }
+    return value
   }
 
   private func boolProperty(_ source: TISInputSource, _ key: CFString) -> Bool {
-    guard let value = anyProperty(source, key) else { return false }
-    if CFGetTypeID(value) == CFBooleanGetTypeID(), let bool = value as? Bool {
-      return bool
-    }
-    if let number = value as? NSNumber { return number.boolValue }
-    return false
+    (anyProperty(source, key) as? NSNumber)?.boolValue ?? false
   }
 }

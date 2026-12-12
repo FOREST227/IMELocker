@@ -1,8 +1,8 @@
 import Cocoa
 import Carbon
 
-private func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
-  if !condition() { fputs("FAIL: \(message)\n", stderr); exit(1) }
+func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+  if !condition() { FileHandle.standardError.write(Data("FAIL: \(message)\n".utf8)); exit(1) }
 }
 
 final class FakeInputSystem: InputSourceSystem {
@@ -40,7 +40,7 @@ final class FakeUserActivityProvider: UserActivityProvider {
   func secondsSinceLastKeyboardActivity() -> TimeInterval { idleSeconds }
 }
 
-private func waitUntil(_ message: String, timeout: TimeInterval = 2, _ predicate: () -> Bool) {
+@MainActor private func waitUntil(_ message: String, timeout: TimeInterval = 2, _ predicate: () -> Bool) {
   let deadline = Date().addingTimeInterval(timeout)
   while !predicate() && Date() < deadline {
     RunLoop.main.run(until: Date().addingTimeInterval(0.01))
@@ -49,28 +49,46 @@ private func waitUntil(_ message: String, timeout: TimeInterval = 2, _ predicate
 }
 
 // Only the transport is replaced; UpdateChecker's parsing, scheduling and cache run unchanged.
-private final class ReleaseProtocol: URLProtocol {
-  static var status = 200
-  static var payload = "{\"tag_name\":\"v0.0.4\"}"
-  static var requests = 0
-  static var lastRequest: URLRequest?
+private final class ReleaseProtocol: URLProtocol, @unchecked Sendable {
+  // URLSession invokes the protocol on a loading thread, not the main actor.
+  // Only the fixture is shared; URLProtocol and its client stay on that thread.
+  private final class Fixture: @unchecked Sendable {
+    let lock = NSLock()
+    var code = 200
+    var count = 0
+    var last: URLRequest?
+    func access<T>(_ body: (Fixture) -> T) -> T {
+      lock.lock()
+      defer { lock.unlock() }
+      return body(self)
+    }
+  }
+  private static let fixture = Fixture()
+  static var status: Int {
+    get { fixture.access { $0.code } }
+    set { fixture.access { $0.code = newValue } }
+  }
+  static var requests: Int { fixture.access { $0.count } }
+  static var lastRequest: URLRequest? { fixture.access { $0.last } }
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
   override func startLoading() {
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [self] in
-      Self.requests += 1
-      Self.lastRequest = request
-      let response = HTTPURLResponse(url: request.url!, statusCode: Self.status,
-                                     httpVersion: nil, headerFields: nil)!
-      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-      client?.urlProtocol(self, didLoad: Data(Self.payload.utf8))
-      client?.urlProtocolDidFinishLoading(self)
+    precondition(!Thread.isMainThread)
+    Thread.sleep(forTimeInterval: 0.15)
+    let code = Self.fixture.access { state in
+      state.count += 1
+      state.last = request
+      return state.code
     }
+    let response = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: nil)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: Data(#"{"tag_name":"v0.0.4"}"#.utf8))
+    client?.urlProtocolDidFinishLoading(self)
   }
   override func stopLoading() {}
 }
 
-private final class TestDistributedCenter: DistributedNotificationCenter, @unchecked Sendable {
+final class TestDistributedCenter: DistributedNotificationCenter, @unchecked Sendable {
   private let local = NotificationCenter()
   override func addObserver(_ observer: Any, selector: Selector, name: Notification.Name?,
                             object: String?, suspensionBehavior: SuspensionBehavior) {
@@ -85,7 +103,7 @@ private final class TestDistributedCenter: DistributedNotificationCenter, @unche
 
 @main
 struct RegressionTests {
-  static func main() {
+  @MainActor static func main() {
     // A lower/equal remote version must never be presented as an upgrade.
     for (remote, local, wanted) in [
       ("0.0.2", "0.0.3", false), ("v0.0.3", "0.0.3", false),
@@ -98,6 +116,8 @@ struct RegressionTests {
       expect(ReleaseVersion.isNewer(remote, than: local) == wanted, "version \(remote) vs \(local)")
     }
 
+    runAdapterTests()
+    runEngineTests()
     let suite = "IMELocker.tests.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -115,6 +135,15 @@ struct RegressionTests {
       userActivityProvider: userActivityProvider
     )
     runMenuTests(lockService: service)
+    service.targetInputSourceID = "test.ime"
+    let inactive = RunningAppInfo(bundleIdentifier: "test.excluded", localizedName: "Other")
+    userActivityProvider.hasPressedMouseButtons = true
+    service.setAppExcluded(true, app: inactive)
+    service.removeExcludedApp(bundleIdentifier: inactive.bundleIdentifier)
+    expect(system.selections.isEmpty, "R2 unrelated exclusion removal during interaction must not switch")
+    userActivityProvider.hasPressedMouseButtons = false
+    service.targetInputSourceID = nil
+
     expect(service.lockStatus == .noTarget, "empty preferences cannot report locked")
     service.targetInputSourceID = "test.ime"
     expect(service.lockStatus == .restoring, "different input source is not locked yet")
@@ -153,10 +182,14 @@ struct RegressionTests {
     system.current = InputSource(id: "test.abc", name: "ABC")
     notifications.deliver(kTISNotifyEnabledKeyboardInputSourcesChanged)
     waitUntil("re-enabled target must resume lock", timeout: 1) { system.current.id == "test.ime" }
+    // The preceding three rapid switches intentionally exhaust one budget.
+    // The watchdog case starts a fresh session, still using the real scheduler.
+    service.stop()
+    service.start()
     system.secure = true
     system.current = InputSource(id: "test.abc", name: "ABC")
     notifications.deliver(kTISNotifySelectedKeyboardInputSourceChanged)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    RunLoop.main.run(until: Date().addingTimeInterval(0.4))
     expect(system.current.id == "test.abc", "notification must respect secure input")
     system.secure = false
     waitUntil("periodic fallback resumes when secure input ends without a notification", timeout: 6) {
@@ -164,11 +197,13 @@ struct RegressionTests {
     }
 
     system.current = InputSource(id: "test.abc", name: "ABC")
+    workspaceNotifications.post(name: NSWorkspace.willSleepNotification, object: nil)
     workspaceNotifications.post(name: NSWorkspace.didWakeNotification, object: nil)
     waitUntil("system wake restores target immediately", timeout: 1) {
       system.current.id == "test.ime"
     }
     system.current = InputSource(id: "test.abc", name: "ABC")
+    workspaceNotifications.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
     workspaceNotifications.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
     waitUntil("session unlock restores target immediately", timeout: 1) {
       system.current.id == "test.ime"
@@ -190,24 +225,9 @@ struct RegressionTests {
     expect(stateCallbackCount == 1, "atomic lock notifies observers once")
     service.removeStateChangeHandler(handlerID)
 
-    system.selectStatus = OSStatus(-50)
-    system.current = InputSource(id: "test.abc", name: "ABC")
-    service.enforceSync(reason: "fail-1")
-    expect(service.currentEnforceDelay() >= 0.10, "first failure backs off enforce delay")
-    service.enforceSync(reason: "fail-2")
-    expect(service.currentEnforceDelay() >= 0.20, "consecutive failures increase backoff")
-    system.selectStatus = noErr
-    service.enforceSync(reason: "recover")
-    expect(system.current.id == "test.ime" && service.currentEnforceDelay() == InputSourceLockService.defaultEnforceDelay,
-           "recovery resets failure backoff")
-
-    for _ in 0..<5 {
-      system.current = InputSource(id: "test.abc", name: "ABC")
-      service.enforceSync(reason: "bounce")
-    }
-    expect(service.currentEnforceDelay() >= 0.10, "rapid bounce loop backs off enforce delay")
-    service.lock(to: "test.ime", reason: "reset-backoff")
-    expect(service.currentEnforceDelay() == InputSourceLockService.defaultEnforceDelay, "explicit lock resets backoff")
+    // Failure and bounce tests now assert the actual scheduled calls on a manual clock.
+    service.isEnabled = false
+    service.isEnabled = true
 
     // Active typing strictly refuses background restoration until typing pauses.
     userActivityProvider.idleSeconds = 0.05
@@ -244,8 +264,8 @@ struct RegressionTests {
 
     // Mode-enabled parent containers are filtered out when their concrete child modes exist.
     let filteredSources = CarbonInputSourceSystem.filterSelectableSources([
-      .init(id: "com.tencent.inputmethod.wetype", name: "微信输入法", isModeEnabledParent: true, isInputMode: false),
-      .init(id: "com.tencent.inputmethod.wetype.pinyin", name: "微信输入法", isModeEnabledParent: false, isInputMode: true),
+      .init(id: "com.tencent.inputmethod.wetype", name: "微信输入法", isModeEnabledParent: true, isInputMode: false, bundleID: "test.vendor"),
+      .init(id: "com.tencent.inputmethod.wetype.pinyin", name: "微信输入法", isModeEnabledParent: false, isInputMode: true, bundleID: "test.vendor"),
       .init(id: "com.example.standalone", name: "Standalone IME", isModeEnabledParent: true, isInputMode: false),
       .init(id: "com.apple.keylayout.ABC", name: "ABC", isModeEnabledParent: false, isInputMode: false),
     ])
@@ -263,7 +283,7 @@ struct RegressionTests {
     upgradeDefaults.set("com.tencent.inputmethod.wetype", forKey: "targetInputSourceID")
     let upgradeSystem = FakeInputSystem()
     upgradeSystem.sources = [
-      InputSource(id: "com.tencent.inputmethod.wetype.pinyin", name: "微信输入法"),
+      InputSource(id: "com.tencent.inputmethod.wetype.pinyin", name: "微信输入法", parentID: "com.tencent.inputmethod.wetype"),
       InputSource(id: "com.apple.keylayout.ABC", name: "ABC"),
     ]
     upgradeSystem.current = InputSource(id: "com.tencent.inputmethod.wetype", name: "微信输入法")
@@ -278,7 +298,7 @@ struct RegressionTests {
     upgradeService.start()
     expect(upgradeService.targetInputSourceID == "com.tencent.inputmethod.wetype.pinyin",
            "saved parent target ID must upgrade to concrete child input mode")
-    expect(upgradeService.lockStatus == .locked, "parent container as current counts as locked")
+    expect(upgradeService.lockStatus == .ambiguous, "a parent alone is not proof of a specific mode")
     upgradeService.enforceSync(reason: "parent-match")
     expect(upgradeSystem.selections.isEmpty, "matching parent container must not re-select")
     upgradeService.isEnabled = false
@@ -301,8 +321,7 @@ struct RegressionTests {
     frontmostProvider.currentApp = terminal
     system.current = InputSource(id: "test.abc", name: "ABC")
     service.removeExcludedApp(bundleIdentifier: terminal.bundleIdentifier)
-    expect(system.current.id == "test.ime" && service.lockStatus == .locked,
-           "removing exclusion immediately restores target")
+    waitUntil("removing the active exclusion restores after guards") { system.current.id == "test.ime" && service.lockStatus == .locked }
     service.setAppExcluded(true, app: terminal)
     service.clearExcludedApps()
     expect(service.excludedApps().isEmpty, "clearing exclusions empties list")
@@ -359,7 +378,7 @@ struct RegressionTests {
     expect(disabledImg != nil && disabledImg?.isTemplate == true, "disabled renders as template image")
 
     // Verify rendered pixel colors are semantically distinct (green vs orange-red vs red vs yellow).
-    func averageOpaqueRGB(for status: LockStatus, appearanceName: NSAppearance.Name) -> (CGFloat, CGFloat, CGFloat) {
+    @MainActor func averageOpaqueRGB(for status: LockStatus, appearanceName: NSAppearance.Name) -> (CGFloat, CGFloat, CGFloat) {
       let image = SFSymbol.statusImage(for: status, pointSize: 16, weight: .regular)!
       let size = NSSize(width: 24, height: 24)
       let rep = NSBitmapImageRep(
@@ -512,7 +531,7 @@ struct RegressionTests {
         updated = version == "0.0.4"
         app.abortModal()
       }
-      let watchdog = Timer(timeInterval: 2, repeats: false) { _ in app.abortModal() }
+      let watchdog = Timer(timeInterval: 2, repeats: false) { _ in MainActor.assumeIsolated { NSApp.abortModal() } }
       RunLoop.main.add(watchdog, forMode: .common)
       alert.runModal()
       watchdog.invalidate()

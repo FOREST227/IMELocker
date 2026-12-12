@@ -1,46 +1,121 @@
-name: Build & Release
+name: Candidate, signed draft and reviewed release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "Run on a version tag. Draft signs and notarizes; publish only promotes reviewed assets."
+        type: choice
+        required: true
+        options: [draft, publish]
+      accepted_tag:
+        description: "Publish only: type the exact reviewed tag, including v"
+        type: string
+      manifest_sha256:
+        description: "Publish only: reviewed SHA256SUMS.txt SHA-256 (lowercase)"
+        type: string
+      tests_accepted:
+        description: "Publish only: install, upgrade, rollback and real input checks passed on Intel and Apple Silicon"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  IMELOCKER_PUBLIC_ONLY: "0"
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build:
+  preflight:
     runs-on: macos-latest
-    permissions:
-      contents: write
-
+    env:
+      IMELOCKER_DISTRIBUTION: local
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Validate release version
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate tag and acceptance inputs
+        env:
+          PHASE: ${{ inputs.phase }}
+          ACCEPTED_TAG: ${{ inputs.accepted_tag }}
+          ACCEPTED: ${{ inputs.tests_accepted }}
+          DIGEST: ${{ inputs.manifest_sha256 }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
-          if [[ "$VERSION" != "$APP_VERSION" ]]; then
-            echo "Tag $VERSION does not match Info.plist $APP_VERSION" >&2
-            exit 1
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+          [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == "v$version" ]]
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$PHASE" == publish ]]; then
+            [[ "$ACCEPTED" == true && "$ACCEPTED_TAG" == "$GITHUB_REF_NAME" && "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
           fi
-
-      - name: Regression tests
+      - name: Regression suite
+        if: inputs.phase != 'publish'
         run: bash scripts/test.sh
-
-      - name: Compile both architectures and prepare three app bundles
-        run: bash build.sh --target all
-
-      - name: Package verified DMGs without recompiling
+      - name: Tag dry run (ad-hoc only, no release)
+        if: github.event_name == 'push'
         run: |
+          source scripts/toolchain.sh
+          ime_toolchain_summary
+          bash build.sh --target all
           for target in universal x86_64 arm64; do
             bash scripts/build_dmg.sh "${GITHUB_REF_NAME#v}" "$target" --skip-build
           done
 
-      - name: Publish release
+  draft:
+    if: github.event_name == 'workflow_dispatch' && inputs.phase == 'draft'
+    needs: preflight
+    environment: ime-notary
+    runs-on: [self-hosted, macOS, ime-notary]
+    permissions:
+      contents: write
+    env:
+      IMELOCKER_DISTRIBUTION: developer-id
+      IMELOCKER_SIGN_IDENTITY: ${{ vars.IMELOCKER_SIGN_IDENTITY }}
+      IMELOCKER_NOTARY_PROFILE: ${{ vars.IMELOCKER_NOTARY_PROFILE }}
+      IMELOCKER_XCODE_VERSION: ${{ vars.IMELOCKER_XCODE_VERSION }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate dedicated runner and run tests with pinned Xcode
+        run: |
+          source scripts/toolchain.sh
+          ime_toolchain_summary
+          [[ -n "$IMELOCKER_XCODE_VERSION" && "$(xcodebuild -version | head -n 1)" == "Xcode $IMELOCKER_XCODE_VERSION" ]]
+          [[ -n "$IMELOCKER_NOTARY_PROFILE" && -s "docs/releases/$GITHUB_REF_NAME.md" ]]
+          IMELOCKER_DISTRIBUTION=local bash scripts/test.sh
+      - name: Sign apps and images, notarize, staple and verify final bytes
+        run: |
+          bash build.sh --target all
+          for target in universal x86_64 arm64; do
+            bash scripts/build_dmg.sh "${GITHUB_REF_NAME#v}" "$target" --skip-build
+          done
+      - name: Upload draft only
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/publish_release.sh "$GITHUB_REF_NAME"
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.phase == 'publish'
+    needs: preflight
+    environment: ime-release
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify reviewed draft assets and promote without rebuilding
+        env:
+          IMELOCKER_DISTRIBUTION: developer-id
+          IMELOCKER_SIGN_IDENTITY: ${{ vars.IMELOCKER_SIGN_IDENTITY }}
+          IMELOCKER_ACCEPTED_TAG: ${{ inputs.accepted_tag }}
+          DIGEST: ${{ inputs.manifest_sha256 }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish_release.sh "$GITHUB_REF_NAME" --publish "$DIGEST"
