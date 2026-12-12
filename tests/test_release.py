@@ -19,6 +19,12 @@ set -eu
 echo "$*" >> calls.log
 state="$(cat state)"
 case "$1 $2" in
+  "api repos/"*/commits/*)
+    if [[ "$SCENARIO" == moved || ( "$SCENARIO" == moved_late && "$state" == draft ) ]]; then
+      echo moved
+    else
+      echo "$GITHUB_SHA"
+    fi;;
   "api --paginate")
     case "$3" in
       */releases\?*)
@@ -38,7 +44,13 @@ case "$1 $2" in
     [[ "$3" == 'Accept: application/octet-stream' ]]
     cat "remote/${4##*/}"
     if [[ "$SCENARIO" == changed ]]; then echo "99 extra" >> remote/assets; fi;;
-  "release create") [[ "$state" == missing ]]; echo draft > state;;
+  "release create")
+    [[ "$state" == missing ]]
+    while [[ $# -gt 0 ]]; do
+      if [[ "$1" == --notes-file ]]; then cp "$2" uploaded-notes; break; fi
+      shift
+    done
+    echo draft > state;;
   "release upload") [[ "$state" == draft && "$SCENARIO" != upload_fail ]];;
   "release edit") [[ "$state" == draft && "$4" == --draft=false ]]; echo published > state;;
   *) exit 2;;
@@ -80,7 +92,7 @@ class ReleaseTests(unittest.TestCase):
             f'{i}\t{name}\n' for i, name in enumerate(DMGS + [MANIFEST], 1)))
         self.calls_file.touch()
 
-    def run_release(self, state='draft', *args, scenario='', accepted='', distribution='developer-id'):
+    def run_release(self, state='draft', *args, scenario='', accepted='', distribution='developer-id', **extra):
         (self.root / 'state').write_text(state)
         result = subprocess.run(
             ['bash', 'scripts/publish_release.sh', TAG, *args],
@@ -88,7 +100,7 @@ class ReleaseTests(unittest.TestCase):
             env=dict(PATH=str(self.root) + ':' + os.environ['PATH'], TMPDIR=str(self.root),
                      IMELOCKER_DISTRIBUTION=distribution, IMELOCKER_ACCEPTED_TAG=accepted,
                      IMELOCKER_SIGN_IDENTITY='Developer ID Application: Fixture (FAKE)',
-                     SCENARIO=scenario))
+                     SCENARIO=scenario, **extra))
         self.calls = self.calls_file.read_text()
         return result
 
@@ -154,4 +166,61 @@ class ReleaseTests(unittest.TestCase):
         result = self.run_release('draft', '--publish', self.digest, accepted=TAG)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('checksum mismatch', result.stderr)
+        self.assertNotIn('release edit', self.calls)
+
+    def tag_push(self, state='missing', scenario='', **overrides):
+        (self.build / MANIFEST).write_bytes(self.content)
+        env = dict(GITHUB_ACTIONS='true', GITHUB_EVENT_NAME='push', GITHUB_REF_TYPE='tag',
+                   GITHUB_REF_NAME=TAG, GITHUB_SHA='a' * 40, IMELOCKER_PUBLIC_ONLY='0')
+        env.update(overrides)
+        return self.run_release(state, '--from-tag', self.digest, scenario=scenario,
+                                distribution='local', **env)
+
+    def test_tag_push_publishes_verified_draft(self):
+        result = self.tag_push()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('--clobber', self.calls)
+        self.assertLess(self.calls.index('release create'), self.calls.index('release upload'))
+        self.assertLess(self.calls.index('release upload'), self.calls.index('api -H'))
+        self.assertLess(self.calls.rindex('api -H'), self.calls.index('release edit'))
+        self.assertEqual(self.calls.count('api -H'), 4)
+        self.assertEqual(self.calls.count('verify '), 6)
+        self.assertIn('Fixture release notes', (self.root / 'uploaded-notes').read_text())
+        self.assertIn('ad-hoc', (self.root / 'uploaded-notes').read_text())
+
+    def test_tag_push_without_notes_has_download_and_signature_info(self):
+        (self.root / f'docs/releases/{TAG}.md').unlink()
+        result = self.tag_push()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notes = (self.root / 'uploaded-notes').read_text()
+        self.assertIn(DMGS[0], notes)
+        self.assertIn('ad-hoc', notes)
+
+    def test_tag_push_requires_real_matching_event(self):
+        for override in [dict(GITHUB_ACTIONS='false'), dict(GITHUB_EVENT_NAME='workflow_dispatch'),
+                         dict(GITHUB_REF_TYPE='branch'), dict(GITHUB_REF_NAME='v9.9.9'),
+                         dict(IMELOCKER_PUBLIC_ONLY='1')]:
+            with self.subTest(override=override):
+                self.assertNotEqual(self.tag_push(**override).returncode, 0)
+                self.assertNotIn('release ', self.calls)
+
+    def test_tag_push_never_replaces_an_existing_release_or_draft(self):
+        self.assertEqual(self.tag_push('published').returncode, 0)
+        self.assertNotEqual(self.tag_push('draft').returncode, 0)
+        self.assertNotEqual(self.tag_push('inaccessible').returncode, 0)
+        self.assertNotIn('release ', self.calls)
+
+    def test_tag_push_rejects_replaced_artifact_and_moved_ref(self):
+        self.assertNotEqual(self.tag_push(scenario='moved').returncode, 0)
+        (self.build / DMGS[0]).write_bytes(b'changed in transit')
+        self.assertNotEqual(self.tag_push().returncode, 0)
+        self.assertNotIn('release ', self.calls)
+
+    def test_tag_push_keeps_draft_if_verification_fails(self):
+        for scenario in ['upload_fail', 'changed', 'moved_late']:
+            with self.subTest(scenario=scenario):
+                self.assertNotEqual(self.tag_push(scenario=scenario).returncode, 0)
+                self.assertNotIn('release edit', self.calls)
+        (self.remote / '2').write_bytes(b'corrupt')
+        self.assertNotEqual(self.tag_push().returncode, 0)
         self.assertNotIn('release edit', self.calls)

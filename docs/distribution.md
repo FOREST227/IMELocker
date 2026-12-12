@@ -1,6 +1,30 @@
-# 构建、验包与人工放行
+# 发布流程
 
-**推送版本标签只做本地签名的打包演练，不会公开版本。** 正式直发分两次人工操作：先生成已公证的草稿，再按验收过的校验清单放行。脚本存在不代表证书、环境审批、真机验收或发布已完成。
+仓库只维护两条工作流：
+
+- [CI](../.github/workflows/ci.yml)：向 main 推送代码或创建、更新 PR 时，分别检查标准版和仅公开接口版，不发布。
+- [Release](../.github/workflows/release.yml)：向 GitHub 推送新的 `v主版本.次版本.修订号` 标签时，在 GitHub 托管的 macOS 环境自动测试、打包、验包并公开发布，无需手动批准。普通分支推送不会触发。
+
+## 发布一个新版本
+
+1. 在 `Resources/Info.plist` 更新 `CFBundleShortVersionString` 和递增的 `CFBundleVersion`。建议添加对应的 `docs/releases/v版本号.md`。缺少说明时自动使用通用说明。
+2. 先完成适用的[真机验收](acceptance.md)，提交并合入 main，等待 CI 通过。确认当前 HEAD 对应待发布提交。建议限制版本标签的创建和修改权限。
+3. 仅在准备好公开发布时执行以下命令。**推送标签即授权公开发布**，不要移动或重复使用旧标签。
+
+```bash
+version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+git tag -a "v$version" -m "输入法锁定 v$version" && git push origin "refs/tags/v$version"
+```
+
+标签必须与该提交的版本号一致。GitHub 使用标签指向的提交内的工作流，所以本次规则只影响包含这次修改的新标签，已发布版本不变。
+
+## 自动执行的检查
+
+1. `package` 只读检出版本、检查标签与提交，运行回归测试，然后编译 arm64 和 x86_64，合并 universal。三份 DMG 分别校验、只读挂载回验，并生成 `SHA256SUMS.txt`。这四份文件作为同一次运行的 Actions 产物保留 7 天。
+2. `publish` 只在打包成功后执行。下载这批产物并检查清单摘要、三个文件的 SHA-256 和镜像内容。仅在对应版本不存在时创建草稿并上传。随后重新下载草稿的四份附件，核对摘要、文件、标签指向和草稿身份，再转为公开 Release。不会重新编译，也不会上传本机文件。
+3. 自动发布使用 ad-hoc 签名，不使用 Developer ID 或 Apple 公证。发布说明会明确这一点。下载后可在三份 DMG 和校验清单所在目录执行 `shasum -a 256 -c SHA256SUMS.txt`。自动化通过不等于输入法兼容性已在所有设备实测。
+
+已公开版本不会被覆盖；已有同名草稿、查询失败、标签移动、附件不一致时停止。若失败后存在草稿，先人工检查原因与远端状态，勿强推标签或盲目重试。不要在发布过程中手动增删附件。
 
 ## 本地构建（不提交公证，不上传）
 
@@ -24,24 +48,6 @@ done
 - 输出 `build/IMELocker-v<版本>-<架构>.dmg`。打包后先验证镜像，再只读挂载，核对 Applications 链接、签名、架构、可执行文件、图标、完整 plist 与变体。构建时还比对挂载包与原 app 的可执行文件，退出时卸载。可独立运行 `bash scripts/verify_dmg.sh "build/IMELocker-v$version-universal.dmg" universal`。脚本不打开 App；失败后不要误用上次留下的同名镜像。
 - 单独执行 `python3 -B -m unittest discover -s tests -p 'test_*.py'` 可检查构建、签名失败路径与发版状态机。它们使用工具替身，不能替代真实签名、公证、安装或运行测试。
 
-## 正式直发前一次性配置
+## 可选的 Developer ID 分发
 
-1. 保护版本标签与 `ime-notary`、`ime-release` 两个 GitHub 环境，限制为已审核的标签和独立审批人。准备仅供可信发版任务使用的干净 macOS 节点，标签为 `self-hosted`、`macOS`、`ime-notary`；不在该节点执行 PR。节点需具备完整 Xcode、Python 3、GitHub CLI 和预置的 Developer ID Application 签名身份及公证钥匙串配置。
-2. 在两个环境中配置相同的 `IMELOCKER_SIGN_IDENTITY`（证书完整显示名）；在 `ime-notary` 配置 `IMELOCKER_NOTARY_PROFILE`（钥匙串配置名称）与 `IMELOCKER_XCODE_VERSION`（已验证的 Xcode 版本号）。不要把证书私钥、密码、令牌写入仓库、命令参数或日志。缺条件不放行，不能自动降级成 ad-hoc。
-3. 检查版本号、构建号、非空的 `docs/releases/v<版本>.md` 及对应标签提交。发布工作流固定使用 standard 变体；CI 分别编译、测试两个变体。若更换分发变体，草稿与放行的配置必须同时调整，重新完成验收。
-
-## 两次人工操作
-
-**一、生成草稿。** 在 [release.yml](../.github/workflows/release.yml) 手动选择版本标签作为运行引用，选择 `draft`。只允许在受保护环境中操作。该流程设置 `IMELOCKER_DISTRIBUTION=developer-id`，使用 Hardened Runtime 和时间戳签 App，再签外层 DMG；提交各镜像，等待返回 Accepted，装订票据并验证。只有最终镜像验证通过后，`bash scripts/publish_release.sh "$TAG"` 才会生成 `SHA256SUMS.txt` 并上传草稿，打印**清单文件自身**的 SHA-256。不要用单个 DMG 的摘要替代。重传会替换尚未公开的同名草稿附件，之前的验收作废。
-
-**二、验收并放行。** 从该草稿下载三份镜像和校验清单，对照草稿任务输出执行 `shasum -a 256 SHA256SUMS.txt`，再执行 `shasum -a 256 -c SHA256SUMS.txt`。记录标签、提交、清单摘要、系统版本、处理器、输入法版本与结果：
-
-- Intel / macOS 12 及 Apple Silicon 当前目标系统：全新安装、从旧版覆盖升级、重启、退出、回退；核对目标、开关、应用例外与单实例。macOS 13+ 另验登录项批准、撤销。
-- 测系统拼音、微信输入法与 ABC；覆盖切应用后的中文首字、候选、拖动与修饰键、暂停恢复、锁屏唤醒、目标禁用和重新启用。不得记录实际输入内容。未测试的组合标为未验证。
-- 如有阻断或无法确认，保留草稿。全部通过后，对**同一标签**手动选择 `publish`，填写 `accepted_tag`、小写 64 位 `manifest_sha256`，确认 `tests_accepted`，通过人工环境审批。
-
-放行使用 `IMELOCKER_ACCEPTED_TAG` 和 `bash scripts/publish_release.sh "$TAG" --publish "$DIGEST"`。脚本仅下载该草稿的远端附件，核对完整文件列表、清单摘要、镜像字节、签名、票据与只读挂载结果；再核对草稿及附件 ID，最后才公开。不会重新编译或上传。检查和公开不是同一个原子操作，期间不要手工编辑草稿或并发发布。
-
-## 失败处理
-
-仅当分页查询成功且无匹配记录时，草稿阶段才允许新建。无法查询、重复结果、清单变化、额外附件、验包失败都必须先调查。已公开的版本不覆盖。如远端操作结果不确定，先查看实际状态；若已公开且出现问题，停止推广，按已验收的旧包回退，以新版本修复，不替换原附件。
+仓库保留签名、公证及按清单手动验收的脚本能力，不再为其配置独立工作流。默认标签发布不使用这些凭据。如果将来要求 Apple 公证，先修改并验证发行策略，再推送新版本标签。不要用同一个标签同时执行两条发布路径。
