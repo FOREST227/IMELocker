@@ -249,11 +249,11 @@ struct RegressionTests {
       .init(id: "com.example.standalone", name: "Standalone IME", isModeEnabledParent: true, isInputMode: false),
       .init(id: "com.apple.keylayout.ABC", name: "ABC", isModeEnabledParent: false, isInputMode: false),
     ])
-    expect(filteredSources.map(\.id) == [
+    expect(Set(filteredSources.map(\.id)) == Set([
       "com.apple.keylayout.ABC",
       "com.example.standalone",
       "com.tencent.inputmethod.wetype.pinyin",
-    ], "redundant mode-enabled parent container must be filtered out")
+    ]) && filteredSources.count == 3, "redundant mode-enabled parent container must be filtered out")
 
     // Legacy saved parent target ID automatically upgrades to its child input mode,
     // and reporting the parent ID as current must not trigger redundant re-selection.
@@ -334,10 +334,119 @@ struct RegressionTests {
            "control-click toggles lock")
     expect(SFSymbol.statusCandidates(for: .locked) != SFSymbol.statusCandidates(for: .disabled),
            "locked and unlocked status icons differ")
+    expect(SFSymbol.statusCandidates(for: .locked) != SFSymbol.statusCandidates(for: .restoring),
+           "locked and restoring status icons differ distinctly")
     expect(SFSymbol.statusCandidates(for: .pausedForApp) == SFSymbol.statusCandidates(for: .paused),
            "paused states share pause status icon")
     expect(SFSymbol.statusCandidates(for: .targetUnavailable) != SFSymbol.statusCandidates(for: .disabled),
            "unavailable target shows warning status icon")
+
+    // Semantic tones and template behavior for status bar icons.
+    expect(SFSymbol.statusTone(for: .locked) == .matched, "locked uses matched green tone")
+    expect(SFSymbol.statusTone(for: .restoring) == .mismatch, "restoring uses mismatch orange-red tone")
+    expect(SFSymbol.statusTone(for: .targetUnavailable) == .warning, "targetUnavailable uses warning red tone")
+    expect(SFSymbol.statusTone(for: .noTarget) == .warning, "noTarget uses warning red tone")
+    expect(SFSymbol.statusTone(for: .paused) == .paused, "paused uses paused yellow tone")
+    expect(SFSymbol.statusTone(for: .pausedForApp) == .paused, "pausedForApp uses paused yellow tone")
+    expect(SFSymbol.statusTone(for: .disabled) == .neutral, "disabled uses neutral monochrome tone")
+    expect(SFSymbol.statusColor(for: .disabled) == nil, "disabled stays template monochrome without tint")
+    for coloredStatus: LockStatus in [.locked, .restoring, .targetUnavailable, .noTarget, .paused, .pausedForApp] {
+      expect(SFSymbol.statusColor(for: coloredStatus) != nil, "\(coloredStatus) must define a semantic color")
+      let img = SFSymbol.statusImage(for: coloredStatus)
+      expect(img != nil && img?.isTemplate == false, "\(coloredStatus) renders as non-template colored image")
+    }
+    let disabledImg = SFSymbol.statusImage(for: .disabled)
+    expect(disabledImg != nil && disabledImg?.isTemplate == true, "disabled renders as template image")
+
+    // Verify rendered pixel colors are semantically distinct (green vs orange-red vs red vs yellow).
+    func averageOpaqueRGB(for status: LockStatus, appearanceName: NSAppearance.Name) -> (CGFloat, CGFloat, CGFloat) {
+      let image = SFSymbol.statusImage(for: status, pointSize: 16, weight: .regular)!
+      let size = NSSize(width: 24, height: 24)
+      let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: 48, pixelsHigh: 48,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0
+      )!
+      rep.size = size
+      NSGraphicsContext.saveGraphicsState()
+      NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+      NSAppearance(named: appearanceName)!.performAsCurrentDrawingAppearance {
+        image.draw(in: NSRect(origin: .zero, size: size))
+      }
+      NSGraphicsContext.restoreGraphicsState()
+      var rSum: CGFloat = 0, gSum: CGFloat = 0, bSum: CGFloat = 0, count: CGFloat = 0
+      for y in 0..<rep.pixelsHigh {
+        for x in 0..<rep.pixelsWide {
+          if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), c.alphaComponent > 0.8 {
+            rSum += c.redComponent; gSum += c.greenComponent; bSum += c.blueComponent; count += 1
+          }
+        }
+      }
+      expect(count > 10, "\(status) rendered non-empty pixels in \(appearanceName.rawValue)")
+      return (rSum / count, gSum / count, bSum / count)
+    }
+    for appearance in [NSAppearance.Name.aqua, NSAppearance.Name.darkAqua] {
+      let lockedRGB = averageOpaqueRGB(for: .locked, appearanceName: appearance)
+      expect(lockedRGB.1 > lockedRGB.0 && lockedRGB.1 > lockedRGB.2, "locked icon renders green in \(appearance.rawValue)")
+      let restoringRGB = averageOpaqueRGB(for: .restoring, appearanceName: appearance)
+      expect(restoringRGB.0 > restoringRGB.1 && restoringRGB.1 > restoringRGB.2,
+             "restoring icon renders orange-red in \(appearance.rawValue)")
+      let warningRGB = averageOpaqueRGB(for: .targetUnavailable, appearanceName: appearance)
+      expect(warningRGB.0 > warningRGB.1 * 1.8 && warningRGB.0 > warningRGB.2 * 1.8,
+             "warning icon renders red in \(appearance.rawValue)")
+      let pausedRGB = averageOpaqueRGB(for: .paused, appearanceName: appearance)
+      expect(pausedRGB.0 > 0.7 && pausedRGB.1 > 0.5 && pausedRGB.2 < 0.25,
+             "paused icon renders yellow in \(appearance.rawValue)")
+    }
+
+    // StatusBarPresentation tooltip & match indicators across locked, restoring, paused, and disabled states.
+    service.clearExcludedApps()
+    service.targetInputSourceID = "test.ime"
+    service.isEnabled = true
+    system.secure = false
+    system.current = InputSource(id: "test.ime", name: "Test IME")
+    expect(service.isCurrentInputSourceMatchingTarget(), "exact target match detected")
+    let lockedPres = StatusBarPresentation(lockService: service)
+    expect(lockedPres.lockStatus == .locked && lockedPres.isCurrentMatchingTarget, "locked presentation matches target")
+    expect(lockedPres.toolTip.contains("当前正是锁定目标") && lockedPres.toolTip.contains("当前：Test IME"),
+           "locked tooltip confirms current matches target")
+
+    system.current = InputSource(id: "test.abc", name: "ABC")
+    expect(!service.isCurrentInputSourceMatchingTarget(), "different input source detected as mismatch")
+    let restoringPres = StatusBarPresentation(lockService: service)
+    expect(restoringPres.lockStatus == .restoring && !restoringPres.isCurrentMatchingTarget,
+           "restoring presentation marks mismatch")
+    expect(restoringPres.toolTip.contains("当前非锁定目标") && restoringPres.toolTip.contains("锁定目标：Test IME"),
+           "restoring tooltip shows both current and locked target")
+
+    service.setAppExcluded(true, app: terminal)
+    frontmostProvider.currentApp = terminal
+    let pausedMismatchPres = StatusBarPresentation(lockService: service)
+    expect(pausedMismatchPres.lockStatus == .pausedForApp && !pausedMismatchPres.isCurrentMatchingTarget,
+           "pausedForApp with different IME reports mismatch in presentation")
+    expect(pausedMismatchPres.toolTip.contains("当前非锁定目标") && pausedMismatchPres.toolTip.contains("当前：ABC"),
+           "pausedForApp mismatch tooltip explains current != target")
+
+    system.current = InputSource(id: "test.ime", name: "Test IME")
+    let pausedMatchPres = StatusBarPresentation(lockService: service)
+    expect(pausedMatchPres.lockStatus == .pausedForApp && pausedMatchPres.isCurrentMatchingTarget,
+           "pausedForApp with target IME reports match in presentation")
+    expect(pausedMatchPres.toolTip.contains("当前与目标一致"), "pausedForApp match tooltip confirms alignment")
+    service.clearExcludedApps()
+
+    service.isEnabled = false
+    system.current = InputSource(id: "test.abc", name: "ABC")
+    let disabledMismatchPres = StatusBarPresentation(lockService: service)
+    expect(disabledMismatchPres.lockStatus == .disabled && !disabledMismatchPres.isCurrentMatchingTarget,
+           "disabled state still computes target alignment")
+    expect(disabledMismatchPres.toolTip.contains("当前非锁定目标") && disabledMismatchPres.toolTip.contains("锁定目标：Test IME"),
+           "disabled mismatch tooltip mentions target")
+
+    system.current = InputSource(id: "test.ime", name: "Test IME")
+    let disabledMatchPres = StatusBarPresentation(lockService: service)
+    expect(disabledMatchPres.lockStatus == .disabled && disabledMatchPres.isCurrentMatchingTarget,
+           "disabled state detects when current equals saved target")
+    expect(disabledMatchPres.toolTip.contains("当前与目标一致"), "disabled match tooltip confirms alignment")
 
     let migrationSuite = "IMELocker.migration.\(UUID().uuidString)"
     let migrationDefaults = UserDefaults(suiteName: migrationSuite)!

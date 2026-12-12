@@ -13,3 +13,67 @@ enum LockStatus: Equatable {
     }
   }
 }
+
+struct StatusBarPresentation: Equatable {
+  let lockStatus: LockStatus
+  let currentInputSourceName: String
+  let targetInputSourceName: String?
+  let isCurrentMatchingTarget: Bool
+
+  init(
+    lockStatus: LockStatus,
+    currentInputSourceName: String,
+    targetInputSourceName: String?,
+    isCurrentMatchingTarget: Bool
+  ) {
+    self.lockStatus = lockStatus
+    self.currentInputSourceName = currentInputSourceName
+    self.targetInputSourceName = targetInputSourceName
+    self.isCurrentMatchingTarget = isCurrentMatchingTarget
+  }
+
+  init(lockService: InputSourceLockService) {
+    let available = lockService.selectableInputSources()
+    let current = lockService.currentInputSource()
+    let targetID = lockService.targetInputSourceID
+    let target = targetID.flatMap { id in available.first(where: { $0.id == id }) }
+
+    self.lockStatus = lockService.lockStatus(current: current, selectableSources: available)
+    self.currentInputSourceName = current?.name ?? AppConstants.unknownInputSourceName
+    self.targetInputSourceName = target?.name
+    self.isCurrentMatchingTarget = lockService.isCurrentInputSourceMatchingTarget(current: current)
+  }
+
+  var statusLine: String {
+    switch lockStatus {
+    case .locked:
+      return "\(lockStatus.description) · 当前正是锁定目标"
+    case .restoring, .targetUnavailable:
+      return "\(lockStatus.description) · 当前非锁定目标"
+    case .paused, .pausedForApp:
+      let matchText = isCurrentMatchingTarget ? "当前与目标一致" : "当前非锁定目标"
+      return "\(lockStatus.description) · \(matchText)"
+    case .disabled:
+      guard targetInputSourceName != nil else { return lockStatus.description }
+      let matchText = isCurrentMatchingTarget ? "当前与目标一致" : "当前非锁定目标"
+      return "\(lockStatus.description) · \(matchText)"
+    case .noTarget:
+      return lockStatus.description
+    }
+  }
+
+  var inputSourceDetailLine: String {
+    if !isCurrentMatchingTarget, let targetInputSourceName {
+      return "当前：\(currentInputSourceName) · 锁定目标：\(targetInputSourceName)"
+    }
+    return "当前：\(currentInputSourceName)"
+  }
+
+  var toolTip: String {
+    "\(statusLine)\n\(inputSourceDetailLine)\n左键打开菜单 · 右键快捷切换"
+  }
+
+  var accessibilityLabel: String {
+    "\(statusLine)，\(inputSourceDetailLine)"
+  }
+}

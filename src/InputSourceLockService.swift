@@ -323,6 +323,12 @@ final class InputSourceLockService {
     return selectableInputSources().first(where: { $0.id == id })
   }
 
+  func isCurrentInputSourceMatchingTarget(current: InputSource? = nil) -> Bool {
+    guard let targetID = targetInputSourceID else { return false }
+    let activeSource = current ?? currentInputSource()
+    return isCurrentAlreadyWithinTarget(currentID: activeSource?.id, targetID: targetID)
+  }
+
   func enforce(reason: String) {
     scheduleEnforce(reason: reason, typingGuard: .strict)
   }

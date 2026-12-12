@@ -6,7 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
   private let menu = NSMenu()
   private let updateChecker = UpdateChecker()
-  private var displayedLockStatus: LockStatus?
+  private var displayedPresentation: StatusBarPresentation?
   private var isMenuOpen = false
   private let menuBuilder = StatusMenuBuilder()
   private lazy var menuActions = StatusMenuActionHandlers(
@@ -37,7 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     lockService.start()
-    updateStatusButton(using: lockService.lockStatus)
+    updateStatusButton(using: StatusBarPresentation(lockService: lockService))
   }
 
   func menuWillOpen(_ menu: NSMenu) {
@@ -56,28 +56,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   private func handleLockStateChanged() {
-    updateStatusButton(using: lockService.lockStatus)
+    updateStatusButton(using: StatusBarPresentation(lockService: lockService))
     if isMenuOpen { menuBuilder.updateInformation(menu: menu, using: currentState()) }
   }
 
-  private func updateStatusButton(using lockStatus: LockStatus) {
+  private func updateStatusButton(using presentation: StatusBarPresentation) {
     guard let button = statusItem.button else { return }
-    guard displayedLockStatus != lockStatus else { return }
-    displayedLockStatus = lockStatus
-    button.toolTip = "\(lockStatus.description)\n左键打开菜单 · 右键快捷切换"
-    button.setAccessibilityLabel(lockStatus.description)
-    button.image = makeStatusImage(for: lockStatus)
-    button.imagePosition = .imageOnly
-    // 不设置 contentTintColor，由系统根据菜单栏外观自动着色（暗色=白，亮色=黑）
+    guard displayedPresentation != presentation else { return }
+    let needsImageUpdate = displayedPresentation?.lockStatus != presentation.lockStatus
+    displayedPresentation = presentation
+    button.toolTip = presentation.toolTip
+    button.setAccessibilityLabel(presentation.accessibilityLabel)
+    if needsImageUpdate {
+      button.image = makeStatusImage(for: presentation.lockStatus)
+      button.imagePosition = .imageOnly
+      button.contentTintColor = nil
+    }
   }
 
   private func makeStatusImage(for status: LockStatus) -> NSImage? {
-    let desc = AppConstants.statusImageAccessibilityDescription
-    let candidates = SFSymbol.statusCandidates(for: status)
-    let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
-
-    if let symbol = SFSymbol.image(candidates, description: desc)?.withSymbolConfiguration(config) {
-      symbol.isTemplate = true
+    if let symbol = SFSymbol.statusImage(
+      for: status,
+      pointSize: 15,
+      weight: .regular,
+      description: AppConstants.statusImageAccessibilityDescription
+    ) {
       return symbol
     }
 

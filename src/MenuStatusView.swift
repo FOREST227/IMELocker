@@ -34,9 +34,13 @@ final class MenuStatusView: NSView {
     detail.stringValue = "当前：\(state.currentInputSourceName)"
     detail.toolTip = detail.stringValue
     detail.setAccessibilityLabel(detail.stringValue)
-    let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
-    symbol.image = SFSymbol.image(SFSymbol.statusCandidates(for: state.lockStatus))?
-      .withSymbolConfiguration(config)
+    symbol.contentTintColor = SFSymbol.statusColor(for: state.lockStatus) == nil ? .labelColor : nil
+    symbol.image = SFSymbol.statusImage(
+      for: state.lockStatus,
+      pointSize: 14,
+      weight: .medium,
+      description: nil
+    )
     symbol.setAccessibilityElement(false)
   }
 }
